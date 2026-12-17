@@ -2210,11 +2210,13 @@ def run_strategy_rebalance(strategy_name: str, config_path: str | None,
             targets = dividend_strategy(top_n=top_n, capital=capital,
                                         min_yield=min_yield)
         except Exception as exc:  # noqa: BLE001
+            # 数据源失败必须非零退出：cron_paper_rebalance.bat 过去吞掉异常
+            # 仍打印 done/result=0，12-01 月度调仓静默跳过 11 轮未被发现。
             console.print(f"[red]{exc}[/red]")
-            return
+            raise SystemExit(2)
     else:
         console.print("[red]暂只支持 dividend[/red]")
-        return
+        raise SystemExit(2)
     from .strategy import portfolio_circuit_breaker
 
     cb = portfolio_circuit_breaker()
@@ -2620,11 +2622,13 @@ def run_screen(metric: str, config_path: str | None, top_n: int,
                                    min_mv=min_mv, max_mv=max_mv)
             title = f"高股息率选股（股息率 ≥ {min_yield}%）"
     except Exception as exc:  # noqa: BLE001
+        # 失败必须非零退出：cron_dividend_weekly.bat 过去无条件打印 done、
+        # result=0，连续多期无报告却无人发现（2026-12-04/12-11 实证）。
         console.print(f"[red]{exc}[/red]")
-        return
+        raise SystemExit(2)
     if not hits:
         console.print("[yellow]无结果（可降低阈值）[/yellow]")
-        return
+        raise SystemExit(2)
     if metric == "lowval":
         table = Table(title=title)
         table.add_column("#", justify="right")

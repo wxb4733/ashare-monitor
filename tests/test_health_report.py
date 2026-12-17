@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """scripts/health_report.py 纯函数单测（不触库、不联网）。"""
-from datetime import date
+from datetime import date, datetime
 
 from scripts.health_report import (last_friday_on_or_before, last_weekday_on_or_before, nav_points,
                                    tier, weekdays_between)
@@ -74,3 +74,47 @@ def test_tier_boundaries():
     assert tier("2026-10-01", today) == "stale"   # 22 天
     assert tier("2026-09-30", today) == "stale"   # 23 天
     assert tier(None, today) == "stale"
+
+
+# --- 月度调仓语义检查（12-01 静默跳过 11 轮未被发现） ---
+_RB_LOG = """=== 2026/11/01 15:45:00.83 paper-rebalance start ===
+10 orders
+=== 2026/11/01 15:45:03.49 paper-rebalance done ===
+=== 2026/12/01 15:45:00.85 paper-rebalance start ===
+push2 RemoteDisconnected; akshare failed
+=== 2026/12/01 15:45:09.01 paper-rebalance done ===
+"""
+
+
+def test_rebalance_finding_silent_skip():
+    import scripts.health_report as hr
+
+    f = hr.rebalance_finding(0, _RB_LOG, date(2026, 12, 12),
+                             datetime(2026, 12, 12, 8, 20))
+    assert f and f["level"] == "warn"
+    assert "2026/12/01" in f["title"] and "0 笔" in f["title"]
+    assert hr.rebalance_last_start(_RB_LOG) == "2026/12/01"
+
+
+def test_rebalance_finding_ok_with_orders():
+    import scripts.health_report as hr
+
+    assert hr.rebalance_finding(20, _RB_LOG, date(2026, 12, 12),
+                                datetime(2026, 12, 12, 8, 20)) is None
+
+
+def test_rebalance_finding_no_run_this_month():
+    import scripts.health_report as hr
+
+    log = _RB_LOG.split("=== 2026/12/01")[0]
+    f = hr.rebalance_finding(0, log, date(2026, 12, 12),
+                             datetime(2026, 12, 12, 8, 20))
+    assert f and "本月未触发" in f["title"]
+
+
+def test_rebalance_finding_before_due_time():
+    import scripts.health_report as hr
+
+    # 1 日 15:45 前不算到点
+    assert hr.rebalance_finding(0, _RB_LOG, date(2026, 12, 1),
+                                datetime(2026, 12, 1, 8, 20)) is None

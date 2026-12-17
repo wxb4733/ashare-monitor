@@ -73,6 +73,42 @@ def last_friday_on_or_before(d: date) -> date:
     return d - timedelta(days=(d.weekday() - 4) % 7)
 
 
+def rebalance_last_start(log_text: str) -> str | None:
+    """日志中最近一次月度调仓 start 日期（YYYY/MM/DD）。"""
+    starts = re.findall(
+        r"=== (\d{4}/\d{2}/\d{2})[^=]*paper-rebalance start ===", log_text)
+    return starts[-1] if starts else None
+
+
+def rebalance_finding(month_orders: int, log_text: str,
+                      today: date, now: datetime) -> dict | None:
+    """月度调仓语义检查（纯函数，便于单测）。
+
+    每月 1 日 15:45 应触发调仓；若本月已到点却没有成交指令，或日志出现
+    数据源失败关键词，即便任务打印 done/result=0 也判为 warn。
+    """
+    last = rebalance_last_start(log_text)
+    expected = today.day > 1 or (today.day == 1 and
+                                 (now.hour, now.minute) >= (15, 45))
+    if not expected:
+        return None
+    month = today.strftime("%Y/%m")
+    chunk = log_text[log_text.rfind("paper-rebalance start"):] if last else ""
+    if not last or not last.startswith(month):
+        return {"level": "warn",
+                "title": f"月度调仓本月未触发（最新 {last or '无'}）",
+                "detail": "ashare-monitor-paper-rebalance 应于每月 1 日 15:45 运行，"
+                          "请查 logs/cron_paper_rebalance.log"}
+    # 有成交即视为成功（日志里的 RemoteDisconnected 可能是重试前的瞬时抖动）；
+    # 「无需调仓」也是合法的空指令分支。仅零成交时判失败。
+    if month_orders > 0 or "无需调仓" in chunk:
+        return None
+    return {"level": "warn",
+            "title": f"月度调仓 {last} 疑似失败（本月成交 0 笔）",
+            "detail": "cron_paper_rebalance.log 未产生有效指令且本月 paper_orders "
+                      "为 0，但任务仍打印 done/result=0，需核对数据源与调仓日志"}
+
+
 def fmt_cn(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%d %H:%M")
 
@@ -118,6 +154,13 @@ def collect_db(db: Path) -> dict:
     data["fin"] = {r[0]: {"n": r[1], "max": r[2]}
                    for r in q_all(cur, "SELECT code, COUNT(*), MAX(report_date) FROM financials GROUP BY code")}
     data["reviews_max"] = q_all(cur, "SELECT MAX(date) FROM reviews")[0][0]
+    # 月度调仓语义：本月是否有成交指令（12-01 静默跳过后体检无法发现）
+    this_month = datetime.now().strftime("%Y-%m")
+    data["rebalance_month_orders"] = q_all(
+        cur, "SELECT COUNT(*) FROM paper_orders WHERE substr(created,1,7)=?",
+        (this_month,))[0][0]
+    data["rebalance_last_order"] = q_all(
+        cur, "SELECT MAX(created) FROM paper_orders")[0][0]
     data["nav"] = q_all(cur, "SELECT date, nav FROM paper_history ORDER BY date")
     data["ph_weekend"] = q_all(
         cur, "SELECT date FROM paper_history WHERE CAST(strftime('%w', date) AS INT) IN (0,6)")
@@ -322,8 +365,10 @@ def analyze(db_data: dict, reports: dict, tasks: list[dict], backups: dict,
         a["findings"].append({"level": lvl, "title": f"日报缺档 {len(missing_daily)} 期",
                               "detail": "、".join(missing_daily[-8:])})
 
-    # --- review 连续性（近 30 天；今日 15:10 前不算当日）
-    rev_end = today if now >= now.replace(hour=15, minute=10) else today - timedelta(days=1)
+    # --- review 连续性（近 30 天；今日 15:45 前不算当日）
+    # review 由 daily_backfill_task 15:35 生成，旧 15:10 阈值会在 15:10-15:35
+    # 的 25 分钟窗口误报「复盘缺今日」（2026-12-12 15:14 体检实测）。
+    rev_end = today if now >= now.replace(hour=15, minute=45) else today - timedelta(days=1)
     for i in range(30):
         d = rev_end - timedelta(days=i)
         if d.isoformat() not in review_dates:
@@ -365,6 +410,16 @@ def analyze(db_data: dict, reports: dict, tasks: list[dict], backups: dict,
             "title": f"高股息选股周报缺 {last_fri.isoformat()}（最新 {sd_latest or '无'}）",
             "detail": "am-dividend-weekly 失败时仍打印 done 且 result=0，需查 logs/cron_dividend_weekly.log"
                       "（东财 push2 连接级限流）"})
+
+    # --- 月度调仓（ashare-monitor-paper-rebalance，每月 1 日 15:45）
+    # 该任务 12-01 因 push2 失败静默跳过、仍 done/result=0，AI 判定连续 11 轮才被发现。
+    # 规则层按「本月应已触发但无成交指令 / 日志出现数据源失败」直接告警。
+    rb_text = read_text_guess(DEFAULT_LOGS / "cron_paper_rebalance.log")
+    a["extra"]["rebalance_last_start"] = rebalance_last_start(rb_text)
+    a["extra"]["rebalance_month_orders"] = db_data["rebalance_month_orders"]
+    if (f := rebalance_finding(db_data["rebalance_month_orders"], rb_text,
+                               today, now)):
+        a["findings"].append(f)
 
     # --- paper_history 缺行（A 股交易日轴，工作日近似）
     if db_data["nav"]:

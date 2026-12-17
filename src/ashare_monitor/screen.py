@@ -17,8 +17,9 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,10 @@ _HEADERS = {
     ),
     "Referer": "https://quote.eastmoney.com/",
 }
+# push2 实时行情域在部分环境被连接级限流（RemoteDisconnected），但东财
+# 数据中心域与腾讯行情域独立可达；作为第三级兜底源。
+_DATACENTER_API = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+_DATACENTER_HEADERS = {**_HEADERS, "Referer": "https://data.eastmoney.com/"}
 
 
 @dataclass
@@ -107,16 +112,114 @@ def fetch_dividend_top(top_n: int = 60, min_yield: float = 3.0,
     return hits[:top_n]
 
 
+def fetch_dividend_top_datacenter(top_n: int = 60, min_yield: float = 3.0,
+                                  exclude_st: bool = True,
+                                  min_mv: float | None = None,
+                                  max_mv: float | None = None,
+                                  lookback_days: int = 365) -> list[ScreenHit]:
+    """第三级兜底：东财分红数据中心（非 push2 域）+ 腾讯实时行情。
+
+    push2 连接级限流时行情域整体不可达，但 datacenter-web 与腾讯行情域
+    独立可达。取近 12 个月已实施分红的每 10 股税前派息（PRETAX_BONUS_RMB）
+    汇总为每股股息，除以腾讯现价得到股息率（%）。此源无 PE/PB，留空。
+    """
+    import requests
+
+    since = (date.today() - timedelta(days=lookback_days)).isoformat()
+    agg: dict[str, dict] = {}
+    for page in range(1, 21):  # 最多 10,000 条，足够覆盖近一年全部现金分红
+        params = {
+            "reportName": "RPT_SHAREBONUS_DET",
+            "columns": ("SECURITY_CODE,SECURITY_NAME_ABBR,PRETAX_BONUS_RMB,"
+                        "EX_DIVIDEND_DATE,ASSIGN_PROGRESS,TOTAL_SHARES"),
+            "pageNumber": page, "pageSize": 500,
+            "sortColumns": "EX_DIVIDEND_DATE", "sortTypes": "-1",
+            "filter": f"(EX_DIVIDEND_DATE>='{since}')",
+            "source": "WEB", "client": "WEB",
+        }
+        resp = requests.get(_DATACENTER_API, params=params,
+                            headers=_DATACENTER_HEADERS, timeout=15)
+        resp.raise_for_status()
+        rows = ((resp.json().get("result") or {}).get("data") or [])
+        if not rows:
+            break
+        for r in rows:
+            if r.get("ASSIGN_PROGRESS") != "实施分配":
+                continue
+            code = str(r.get("SECURITY_CODE") or "")
+            dps = _f(r.get("PRETAX_BONUS_RMB"))
+            if not code or dps is None:
+                continue
+            a = agg.setdefault(code, {
+                "name": str(r.get("SECURITY_NAME_ABBR") or code),
+                "dps10": 0.0, "shares": 0.0,
+            })
+            a["dps10"] += dps  # 每 10 股派息（税前，元），多次分红累加
+            a["shares"] = _f(r.get("TOTAL_SHARES")) or a["shares"]
+    if not agg:
+        raise RuntimeError("东财分红数据中心返回空（近一年无实施分配记录）")
+
+    from .providers.tencent import TencentProvider
+
+    provider = TencentProvider()
+    codes = list(agg)
+    prices: dict[str, float] = {}
+    for i in range(0, len(codes), provider.max_num):
+        batch = codes[i:i + provider.max_num]
+        try:
+            for q in provider.fetch(batch):
+                if q.price:
+                    prices[q.code] = q.price
+        except Exception as exc:  # noqa: BLE001 - 单批失败不丢其余批次
+            logger.warning("腾讯行情第 %d 批取价失败: %s",
+                           i // provider.max_num + 1, exc)
+    if not prices:
+        raise RuntimeError("腾讯行情兜底取价全部失败")
+
+    hits: list[ScreenHit] = []
+    for code, a in agg.items():
+        price = prices.get(code)
+        if not price:
+            continue
+        dy = a["dps10"] / 10.0 / price * 100.0
+        if dy < min_yield:
+            continue
+        name = a["name"]
+        if exclude_st and ("ST" in name.upper() or "退" in name):
+            continue
+        mv = a["shares"] * price if a["shares"] else None
+        if min_mv is not None and (mv is None or mv < min_mv * 1e8):
+            continue
+        if max_mv is not None and (mv is not None and mv > max_mv * 1e8):
+            continue
+        hits.append(ScreenHit(
+            code=code, name=name, price=price,
+            dividend_yield=round(dy, 2), pe=None, pb=None,
+            market_value=mv))
+    if not hits:
+        raise RuntimeError("数据中心+腾讯兜底无符合条件的标的")
+    hits.sort(key=lambda x: (x.dividend_yield or 0), reverse=True)
+    return hits[:top_n]
+
+
 def screen_dividend(top_n: int = 60, min_yield: float = 3.0,
                     exclude_st: bool = True,
                     min_mv: float | None = None,
                     max_mv: float | None = None) -> list[ScreenHit]:
-    """高股息率选股（东财 push2 → akshare 全市场行情降级）。"""
-    try:
-        return fetch_dividend_top(top_n, min_yield, exclude_st,
-                                  min_mv, max_mv)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("push2 直连失败，降级 akshare: %s", exc)
+    """高股息率选股：push2（重试）→ akshare → 数据中心+腾讯兜底。"""
+    push_err: Exception | None = None
+    for attempt in range(3):  # push2 连接级抖动重试（1s / 2s 退避）
+        try:
+            return fetch_dividend_top(top_n, min_yield, exclude_st,
+                                      min_mv, max_mv)
+        except Exception as exc:  # noqa: BLE001
+            push_err = exc
+            if attempt < 2:
+                wait = 2 ** attempt
+                logger.warning("push2 第 %d 次失败，%ds 后重试: %s",
+                               attempt + 1, wait, exc)
+                time.sleep(wait)
+    logger.warning("push2 三次失败，降级 akshare: %s", push_err)
     try:
         import akshare as ak
 
@@ -142,9 +245,18 @@ def screen_dividend(top_n: int = 60, min_yield: float = 3.0,
         hits.sort(key=lambda x: (x.dividend_yield or 0), reverse=True)
         return hits[:top_n]
     except Exception as exc:  # noqa: BLE001
+        logger.warning("akshare 全市场行情失败，降级东财分红数据中心+腾讯: %s", exc)
+    try:
+        hits = fetch_dividend_top_datacenter(
+            top_n, min_yield, exclude_st, min_mv, max_mv)
+        logger.warning("使用兜底数据源（东财分红数据中心+腾讯行情）：股息率按 "
+                       "近 12 个月已实施派息/现价计算，PE/PB 留空，口径与 push2 "
+                       "f133 略有差异")
+        return hits
+    except Exception as exc:  # noqa: BLE001
         raise RuntimeError(
-            f"高股息率选股数据源均不可用：{exc}（东财 push2 在部分环境受限，"
-            "请在本机直连验证）") from exc
+            f"高股息率选股数据源均不可用：push2={push_err}; 兜底={exc}"
+            "（东财 push2 与数据中心、腾讯行情均需检查）") from exc
 
 
 def build_screen_report(hits: list[ScreenHit], metric: str,

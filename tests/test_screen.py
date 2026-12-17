@@ -352,3 +352,42 @@ def test_screen_us_lowval(monkeypatch):
     assert "PENNY" not in codes                       # 低价过滤
     assert "HIPE" not in codes                        # 高 PE 过滤
     assert hits[0].code == "GOOGL"                    # PE 最低排最前
+
+
+def test_fetch_dividend_top_datacenter(monkeypatch):
+    """push2/akshare 双失败时的第三级兜底：东财分红数据中心 + 腾讯行情。"""
+    from types import SimpleNamespace
+
+    from ashare_monitor.providers.tencent import TencentProvider
+    from ashare_monitor.screen import fetch_dividend_top_datacenter
+
+    rows = [
+        {"SECURITY_CODE": "600028", "SECURITY_NAME_ABBR": "中国石化",
+         "PRETAX_BONUS_RMB": 3.0, "TOTAL_SHARES": 1.2e11,
+         "ASSIGN_PROGRESS": "实施分配"},
+        {"SECURITY_CODE": "000001", "SECURITY_NAME_ABBR": "ST平安",
+         "PRETAX_BONUS_RMB": 5.0, "TOTAL_SHARES": 2.0e10,
+         "ASSIGN_PROGRESS": "实施分配"},
+        {"SECURITY_CODE": "600519", "SECURITY_NAME_ABBR": "贵州茅台",
+         "PRETAX_BONUS_RMB": 1.0, "TOTAL_SHARES": 1.2e9,
+         "ASSIGN_PROGRESS": "实施分配"},
+    ]
+    pages = iter([rows, []])
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"result": {"data": next(pages, [])}}
+
+    monkeypatch.setattr("requests.get", lambda *a, **k: _Resp())
+    monkeypatch.setattr(TencentProvider, "fetch",
+                        lambda self, codes: [SimpleNamespace(code=c, price=5.0)
+                                             for c in codes])
+    hits = fetch_dividend_top_datacenter(top_n=10, min_yield=3.0)
+    # 600028: 3/10/5*100 = 6%；ST 剔除；茅台 2% 不达阈值
+    assert len(hits) == 1
+    assert hits[0].code == "600028"
+    assert hits[0].dividend_yield == pytest.approx(6.0)
+    assert hits[0].pe is None  # 兜底源不提供 PE/PB
